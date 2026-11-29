@@ -1,0 +1,145 @@
+name: Build PonWrt Firmware (UnionMan UNG00A)
+
+# 上游: pbs05/ponwrt  补丁: wuziwei/ponwrt-ZN504-HG5585F  目标设备: unionman_ung00a
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply_zn504_extras:
+        description: '是否连带 ZN504 的 files/ 覆盖层（honk / tailscale / 主题 / 调优脚本）'
+        required: false
+        default: true
+        type: boolean
+      create_release:
+        description: '是否把固件上传到 GitHub Releases'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REPO: pbs05/ponwrt
+  PATCH_REPO: wuziwei/ponwrt-ZN504-HG5585F
+  UPSTREAM_REF: f6977f2947eb355b106470354feae3d14868fbdd
+
+jobs:
+  build:
+    name: Build UNG00A
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout upstream ponwrt
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_REF }}
+          path: src
+
+      - name: Checkout ZN504/HG5585F patch repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PATCH_REPO }}
+          path: patchsrc
+
+      - name: Apply patch overlay (upstream + fork changes)
+        run: |
+          set -e
+          RSYNC_EXCLUDES=(--exclude '.git/' --exclude '.github/')
+          if [ "${{ github.event.inputs.apply_zn504_extras }}" != "true" ]; then
+            # 只保留内核/网络/PLOAM 等设备无关增强，去掉 ZN504 专属 UI 与覆盖层
+            RSYNC_EXCLUDES+=(--exclude 'files/' --exclude 'package/honk/' --exclude 'package/lucky/' \
+                             --exclude 'package/luci-app-honk/' --exclude 'package/luci-app-lucky/' \
+                             --exclude 'package/luci-lib-daeuniverse/' --exclude 'package/luci-app-airoha-npu/')
+          fi
+          rsync -a "${RSYNC_EXCLUDES[@]}" patchsrc/ src/
+          cd src
+          echo "=== 补丁落地统计 ==="
+          git status --porcelain | head -50
+          git status --porcelain | wc -l
+
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/swift
+          sudo docker image prune --all --force 2>/dev/null || true
+          sudo apt-get clean
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache \
+            cmake cpio curl device-tree-compiler dwarves flex gawk gettext git gperf help2man \
+            intltool libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev lld llvm \
+            ninja-build p7zip-full pahole patch pkgconf python3 python3-docutils python3-pip \
+            python3-ply python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion \
+            swig texinfo uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: Feeds update & install
+        run: |
+          cd src
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Prepare custom packages (fork customize.sh)
+        run: |
+          cd src
+          bash ./scripts/customize.sh || true
+
+      - name: Configure for unionman_ung00a
+        run: |
+          cd src
+          ./scripts/kconfig.pl + configs/an7581.config configs/release.config > .config
+          # 只保留 UNG00A 一个 an7581 目标
+          sed -i -E 's/^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_(.+)=y/# CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_\1 is not set/' .config
+          sed -i -E 's/^# CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_unionman_ung00a is not set/CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_unionman_ung00a=y/' .config
+          sed -i -E 's/^CONFIG_TARGET_airoha_an7581_DEVICE_(.+)=y/# CONFIG_TARGET_airoha_an7581_DEVICE_\1 is not set/' .config
+          sed -i -E 's/^# CONFIG_TARGET_airoha_an7581_DEVICE_unionman_ung00a is not set/CONFIG_TARGET_airoha_an7581_DEVICE_unionman_ung00a=y/' .config
+          make defconfig
+          grep -c "DEVICE_unionman_ung00a=y" .config
+          grep -E "^CONFIG_TARGET_BOARD|^CONFIG_TARGET_SUBTARGET|^CONFIG_TARGET_PROFILE" .config || true
+
+      - name: Download package sources
+        run: |
+          cd src
+          make download -j"$(nproc)"
+
+      - name: Compile firmware
+        run: |
+          cd src
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: Collect artifacts
+        run: |
+          cd src
+          mkdir -p ../output
+          find bin/targets/airoha/an7581/ -type f -name "*unionman_ung00a*" \
+            \( -name "*sysupgrade.itb" -o -name "*recovery.itb" -o -name "*.manifest" \) \
+            -exec cp {} ../output/ \;
+          cd ../output
+          for f in *; do [ -f "$f" ] && sha256sum "$f" >> sha256sums.txt; done
+          ls -lh
+          echo "ARTIFACTS=$(pwd)" >> $GITHUB_ENV
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PonWrt-UNG00A-firmware
+          path: output/*
+          retention-days: 30
+
+      - name: Upload to release
+        if: github.event.inputs.create_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ung00a-${{ github.run_number }}
+          name: PonWrt UNG00A 固件 #${{ github.run_number }}
+          files: output/*
