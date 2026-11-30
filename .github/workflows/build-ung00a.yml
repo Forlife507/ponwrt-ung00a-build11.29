@@ -81,24 +81,49 @@ jobs:
           sudo docker image prune --all --force 2>/dev/null || true
           sudo apt-get clean
 
+      - name: Configure apt (bypass Azure local mirror + retries)
+        run: |
+          set -e
+          # runner 默认使用 Azure 内网镜像（azure.archive.ubuntu.com / us-east-1.ec2.archive.ubuntu.com），
+          # 该镜像近期大量 503 与 Connection failed，直接换回官方 archive 源。
+          sudo sed -i -E 's|http://[a-z0-9.-]+\.archive\.ubuntu\.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' \
+            /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true
+          printf 'Acquire::Retries 8;\nAcquire::http::Timeout 30;\nAcquire::https::Timeout 30;\n' \
+            | sudo tee /etc/apt/apt.conf.d/99-retry >/dev/null
+          grep -h "URIs" /etc/apt/sources.list.d/ubuntu.sources || true
+          sudo apt-get update
+
       - name: Install build dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache \
+          PKGS="asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache \
             cmake cpio curl device-tree-compiler dwarves flex gawk gettext git gperf help2man \
-            intltool libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            intltool libelf-dev libglib2.0-dev libgmp-dev libltdl-dev libmpc-dev libmpfr-dev \
             libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev lld llvm \
             ninja-build p7zip-full pahole patch pkgconf python3 python3-docutils python3-pip \
             python3-ply python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion \
-            swig texinfo uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+            swig texinfo uglifyjs unzip wget xmlto xxd zlib1g-dev zstd"
+          ok=0
+          for i in 1 2 3; do
+            echo "=== 安装依赖，第 ${i} 次尝试 ==="
+            if sudo apt-get install -y --no-install-recommends $PKGS; then ok=1; break; fi
+            echo "!!! 第 ${i} 次失败，改用 kernel.org 镜像后重试"
+            sudo sed -i -E 's|http://(archive|security)\.ubuntu\.com/ubuntu|https://mirrors.edge.kernel.org/ubuntu|g' \
+              /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true
+            sudo apt-get update || true
+            sleep 15
+          done
+          [ "$ok" = "1" ] || { echo "依赖安装连续 3 次失败，属镜像网络问题，请稍后重跑"; exit 1; }
+          ccache --version | head -1; dtc --version
 
       - name: Feeds update & install
         run: |
           cd src
-          ./scripts/feeds update -a
+          for i in 1 2 3; do
+            ./scripts/feeds update -a && break
+            echo "feeds update 第 ${i} 次失败，重试"; sleep 20
+          done
           ./scripts/feeds install -a
 
       - name: Prepare custom packages (fork customize.sh)
@@ -202,7 +227,13 @@ jobs:
       - name: Download package sources
         run: |
           cd src
-          make download -j"$(nproc)"
+          # downloads.openwrt.org 偶发限速/断连，多轮重试后再进编译
+          for i in 1 2 3; do
+            echo "=== make download 第 ${i} 次 ==="
+            make download -j"$(nproc)" && break
+            sleep 20
+          done
+          make download -j1 || echo "仍有部分源码下载失败，编译阶段会再次尝试"
 
       - name: Compile firmware
         run: |
