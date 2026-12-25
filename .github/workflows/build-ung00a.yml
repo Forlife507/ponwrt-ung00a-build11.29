@@ -1,12 +1,14 @@
 name: Build PonWrt Firmware (UnionMan UNG00A)
 
-# 上游: pbs05/ponwrt  补丁: wuziwei/ponwrt-ZN504-HG5585F  目标设备: unionman_ung00a
+# 上游: pbs05/ponwrt @ c2dec6df (2026-12-22, Linux 6.18.67)
+# 补丁: wuziwei/ponwrt-ZN504-HG5585F @ 69966394 (2026-12-24)
+# 目标设备: airoha/an7581 · unionman_ung00a
 
 on:
   workflow_dispatch:
     inputs:
       apply_zn504_extras:
-        description: '是否连带 ZN504 的 files/ 覆盖层（honk / tailscale / 主题 / 调优脚本）'
+        description: '是否连带 ZN504 的 files/ 覆盖层（honk / 主题 / 调优脚本）'
         required: false
         default: true
         type: boolean
@@ -15,8 +17,13 @@ on:
         required: false
         default: true
         type: boolean
+      keep_tailscale:
+        description: '新版补丁默认关闭 tailscale；勾选则强制装回（+ 社区 LuCI 面板，约 +20MB）'
+        required: false
+        default: false
+        type: boolean
       remove_tailscale:
-        description: '精简时是否连 tailscale 一起删（默认保留，它是可用功能、约 +20MB）'
+        description: '强制删除 tailscale（默认已是关闭状态，勾选仅作兜底）'
         required: false
         default: false
         type: boolean
@@ -33,7 +40,8 @@ concurrency:
 env:
   UPSTREAM_REPO: pbs05/ponwrt
   PATCH_REPO: wuziwei/ponwrt-ZN504-HG5585F
-  UPSTREAM_REF: f6977f2947eb355b106470354feae3d14868fbdd
+  UPSTREAM_REF: c2dec6dfb81255ba739eec13f186573318316fb8
+  PATCH_REF: 6996639456bd97f2c2e42d2f14cc988527b6a6f4
 
 jobs:
   build:
@@ -55,6 +63,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ env.PATCH_REPO }}
+          ref: ${{ env.PATCH_REF }}
           path: patchsrc
 
       - name: Apply patch overlay (upstream + fork changes)
@@ -74,18 +83,22 @@ jobs:
           echo "=== 补丁落地统计 ==="
           git status --porcelain | head -50
           git status --porcelain | wc -l
+          echo "=== 设备定义自检（上游已含 UNG00A）==="
+          grep -q "define Device/unionman_ung00a" target/linux/airoha/image/an7581.mk \
+            || { echo "FAIL: 上游已无 unionman_ung00a 定义"; exit 1; }
 
       - name: Free build space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/swift
           sudo docker image prune --all --force 2>/dev/null || true
           sudo apt-get clean
+          df -h /
 
       - name: Configure apt (bypass Azure local mirror + retries)
         run: |
           set -e
           # runner 默认使用 Azure 内网镜像（azure.archive.ubuntu.com / us-east-1.ec2.archive.ubuntu.com），
-          # 该镜像近期大量 503 与 Connection failed，直接换回官方 archive 源。
+          # 该镜像近日大量 503 与 Connection failed，直接换回官方 archive 源。
           sudo sed -i -E 's|http://[a-z0-9.-]+\.archive\.ubuntu\.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' \
             /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true
           printf 'Acquire::Retries 8;\nAcquire::http::Timeout 30;\nAcquire::https::Timeout 30;\n' \
@@ -103,7 +116,7 @@ jobs:
             libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev lld llvm \
             ninja-build p7zip-full pahole patch pkgconf python3 python3-docutils python3-pip \
             python3-ply python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion \
-            swig texinfo uglifyjs unzip wget xmlto xxd zlib1g-dev zstd"
+            swig texinfo uglifyjs unzip wget xmlto xxd zlib1g-dev zstd libdeflate-dev"
           ok=0
           for i in 1 2 3; do
             echo "=== 安装依赖，第 ${i} 次尝试 ==="
@@ -117,19 +130,45 @@ jobs:
           [ "$ok" = "1" ] || { echo "依赖安装连续 3 次失败，属镜像网络问题，请稍后重跑"; exit 1; }
           ccache --version | head -1; dtc --version
 
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ung00a-ccache-${{ env.UPSTREAM_REF }}-${{ env.PATCH_REF }}-${{ github.run_id }}
+          restore-keys: |
+            ung00a-ccache-${{ env.UPSTREAM_REF }}-${{ env.PATCH_REF }}-
+            ung00a-ccache-
+
       - name: Feeds update & install
         run: |
           cd src
+          export CCACHE_DIR=$HOME/.ccache
+          mkdir -p "$CCACHE_DIR"
           for i in 1 2 3; do
             ./scripts/feeds update -a && break
             echo "feeds update 第 ${i} 次失败，重试"; sleep 20
           done
           ./scripts/feeds install -a
+          echo "=== pon 相关 feed 是否就位（新版 customize.sh 依赖它们打补丁）==="
+          ls -d feeds/pon_drivers feeds/pon_userspace
 
       - name: Prepare custom packages (fork customize.sh)
         run: |
           cd src
-          bash ./scripts/customize.sh || true
+          # 新版 customize.sh 会：拉 luci-app-airoha-npu / footstrap / maofan 主题，
+          # 往 pon_drivers·pon_userspace·luci·packages 四个 feed 打 12 个补丁，
+          # 并把 pon_userspace 的 Rust 包切到核心 rust-package.mk。
+          # 网络抖动会让 git clone 失败（脚本 set -e 直接退出），因此最多重试 2 次。
+          for i in 1 2; do
+            echo "=== customize.sh 第 ${i} 次执行 ==="
+            if bash ./scripts/customize.sh; then echo "customize.sh 成功"; rc=0; break; fi
+            rc=1; echo "customize.sh 失败，重试"; sleep 20
+          done
+          echo "customize.sh 退出码: $rc（失败时下面的自检会兜底处理）"
+          echo "=== 定制包落地情况 ==="
+          for d in package/luci-app-airoha-npu package/luci-theme-maofan package/luci-theme-footstrap; do
+            [ -d "$d" ] && echo "有 $d" || echo "无 $d"
+          done
 
       - name: Configure for unionman_ung00a
         run: |
@@ -140,6 +179,22 @@ jobs:
           sed -i -E 's/^# CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_unionman_ung00a is not set/CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_unionman_ung00a=y/' .config
           sed -i -E 's/^CONFIG_TARGET_airoha_an7581_DEVICE_(.+)=y/# CONFIG_TARGET_airoha_an7581_DEVICE_\1 is not set/' .config
           sed -i -E 's/^# CONFIG_TARGET_airoha_an7581_DEVICE_unionman_ung00a is not set/CONFIG_TARGET_airoha_an7581_DEVICE_unionman_ung00a=y/' .config
+
+          # 兜底 1：maofan 主题是 fork 的默认主题（/luci-static/maofan）。
+          # 若 customize.sh 没拉下来，必须把默认主题切回 Vantage，否则 LuCI 白屏。
+          if [ ! -f package/luci-theme-maofan/Makefile ]; then
+            echo "!!! maofan 主题缺失，默认主题回退到 Vantage"
+            if [ -f files/etc/uci-defaults/99-custom-settings ]; then
+              sed -i "s|/luci-static/maofan|/luci-static/vantage|g" files/etc/uci-defaults/99-custom-settings
+            fi
+            printf '%s\n' \
+              '# CONFIG_PACKAGE_luci-theme-maofan is not set' \
+              '# CONFIG_PACKAGE_luci-app-maofan is not set' \
+              '# CONFIG_PACKAGE_maofan-data is not set' \
+              '# CONFIG_PACKAGE_maofan-stun is not set' \
+              >> .config
+          fi
+
           if [ "${{ github.event.inputs.slim_config }}" = "true" ]; then
             echo "=== 应用 UNG00A 精简清单（UNG00A / ZN504 / HG5585F 的 DTS 均无 PCIe、MT79xx 节点 ⇒ 整机无 WiFi） ==="
             # 关键：configs/an7581.config 是 target 级共享配置，里面的 MODULE_DEFAULT_* 会 select PACKAGE_*，
@@ -171,15 +226,29 @@ jobs:
               '# CONFIG_PACKAGE_v2ray-geosite is not set' \
               '# CONFIG_PACKAGE_luci-theme-footstrap is not set' \
               >> .config
-            # tailscale 是真正可用的功能，默认保留；要极限瘦身再手动打开此开关
             if [ "${{ github.event.inputs.remove_tailscale }}" = "true" ]; then
               printf '%s\n' \
                 '# CONFIG_PACKAGE_tailscale is not set' \
                 '# CONFIG_PACKAGE_luci-app-tailscale-community is not set' \
+                '# CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn is not set' \
                 >> .config
             fi
           fi
+          if [ "${{ github.event.inputs.keep_tailscale }}" = "true" ]; then
+            echo "=== 按要求保留 tailscale（fork 新版默认关闭）==="
+            sed -i -E 's/^# CONFIG_PACKAGE_tailscale is not set/CONFIG_PACKAGE_tailscale=y/' .config
+            sed -i -E 's/^# CONFIG_PACKAGE_luci-app-tailscale-community is not set/CONFIG_PACKAGE_luci-app-tailscale-community=y/' .config
+            sed -i -E 's/^# CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn is not set/CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn=y/' .config
+          fi
           make defconfig
+          # 打开 ccache（配合上面的 actions/cache，重复编译大幅省时）
+          sed -i -e 's|^# CONFIG_CCACHE is not set|CONFIG_CCACHE=y|' .config
+          make defconfig >/dev/null 2>&1 || true
+          if grep -q "^CONFIG_CCACHE=y" .config; then
+            echo "OK ccache 已启用"
+          else
+            echo "NOTE ccache 未启用，缓存步骤仅作预热"
+          fi
           grep -c "DEVICE_unionman_ung00a=y" .config
           grep -E "^CONFIG_TARGET_BOARD|^CONFIG_TARGET_SUBTARGET|^CONFIG_TARGET_PROFILE" .config || true
           echo "=== 精简校验（应为 OK） ==="
@@ -199,14 +268,17 @@ jobs:
               echo "OK: MODULE_DEFAULT_${m} 已关闭"
             fi
           done
+          echo "=== Rust 工具链（新版 pon_userspace 为 Rust 包）==="
+          grep -E "^CONFIG_RUST_TOOLCHAIN_PREBUILT|^CONFIG_RUST_TOOLCHAINOPTS" .config || echo "WARN: 未见 Rust 工具链选项"
 
       - name: Verify patch and plugins preserved
         run: |
           cd src
-          echo "=== wuziwei 的 8 个内核网络增强补丁是否仍在树内 ==="
+          echo "=== 内核网络增强补丁（wuziwei 独有 8 个 + 上游自带 925）==="
           for p in 925-net-airoha-add-PON-PPE-offload-metadata.patch \
                    931-net-airoha-fix-wan-ipv6-pppoe-flow-offload.patch \
                    932-net-airoha-ppe-support-bridge-fdb-port-offload.patch \
+                   941-01-net-airoha-npu-expose-cached-firmware-info.patch \
                    941-02-net-airoha-decode-ipv6-smac-metadata.patch \
                    947-net-airoha-initialize-lan-sram-congestion.patch \
                    947-net-airoha-initialize-wan-sram-congestion.patch \
@@ -214,9 +286,28 @@ jobs:
                    951-02-net-airoha-preserve-bridge-ttl.patch; do
             test -f "target/linux/airoha/patches-6.18/$p" && echo "OK patch $p" || { echo "FAIL patch 缺失: $p"; exit 1; }
           done
+          echo "=== 新版新增补丁（998 系列 / PON 恢复类）==="
+          for p in 940-05-udp-fraglist-propagate-dsfield-and-hop-limit.patch \
+                   952-net-airoha-wire-rxcsum-feature-in-set-features.patch \
+                   998-07-net-airoha-refuse-HW-programming-on-cross-ingress-L2-collision.patch \
+                   998-14-net-airoha-fix-ipv6-wed-and-bridge-smac.patch \
+                   998-15-net-airoha-ppe-sync-mtu-and-updmem-across-all-ppes.patch; do
+            test -f "target/linux/airoha/patches-6.18/$p" && echo "OK patch $p" || echo "WARN patch 不在（上游可能已合并）: $p"
+          done
+          echo "=== PON 定制补丁（应为 12 个）==="
+          ls patches/*.patch | wc -l
+          ls patches/
           echo "=== 关键插件是否仍在编译清单里 ==="
           grep -qE "^CONFIG_PACKAGE_luci-app-airoha-npu=[ym]" .config \
             && echo "OK luci-app-airoha-npu" || { echo "FAIL luci-app-airoha-npu 被误删"; exit 1; }
+          grep -qE "^CONFIG_PACKAGE_luci-app-pon=[ym]" .config \
+            && echo "OK luci-app-pon" || echo "WARN: luci-app-pon 未启用"
+          if grep -qE "^CONFIG_PACKAGE_luci-theme-maofan=[ym]" .config; then
+            echo "OK 默认主题 maofan 已启用"
+          else
+            echo "NOTE 默认主题走 Vantage 回退，uci-defaults 已同步改写"
+            grep -n "mediaurlbase" files/etc/uci-defaults/99-custom-settings 2>/dev/null || true
+          fi
           for k in CONFIG_KERNEL_KPROBES CONFIG_KERNEL_BPF_EVENTS CONFIG_KERNEL_DEBUG_INFO_BTF \
                    CONFIG_PACKAGE_kmod-nft-bridge CONFIG_PACKAGE_kmod-nf-flow \
                    CONFIG_PACKAGE_kmod-nf-conntrack-bridge CONFIG_PACKAGE_kmod-sched-bpf \
@@ -227,10 +318,10 @@ jobs:
       - name: Download package sources
         run: |
           cd src
-          # downloads.openwrt.org 偶发限速/断连，多轮重试后再进编译
+          export CCACHE_DIR=$HOME/.ccache
           for i in 1 2 3; do
             echo "=== make download 第 ${i} 次 ==="
-            make download -j"$(nproc)" && break
+            if make download -j"$(nproc)"; then break; fi
             sleep 20
           done
           make download -j1 || echo "仍有部分源码下载失败，编译阶段会再次尝试"
@@ -238,7 +329,11 @@ jobs:
       - name: Compile firmware
         run: |
           cd src
+          export CCACHE_DIR=$HOME/.ccache
+          ccache -M 5G >/dev/null 2>&1 || true
+          ccache -s || true
           make -j"$(nproc)" || make -j1 V=s
+          ccache -s || true
 
       - name: Collect artifacts
         run: |
@@ -250,6 +345,8 @@ jobs:
           cd ../output
           for f in *; do [ -f "$f" ] && sha256sum "$f" >> sha256sums.txt; done
           ls -lh
+          echo "=== 包数量（本次）==="
+          wc -l *.manifest 2>/dev/null || true
           echo "ARTIFACTS=$(pwd)" >> $GITHUB_ENV
 
       - name: Upload artifacts
